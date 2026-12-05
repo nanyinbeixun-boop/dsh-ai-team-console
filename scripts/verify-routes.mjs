@@ -418,6 +418,17 @@ t('未知成员域不抛且记录实际任务域', (() => {
 /* ── 12. S2_5 集成：真用 selectRoute，不硬编码 ─────────────────── */
 console.log('\n[12] 集成：S2_5 补齐成员时用 selectRoute 自动选路')
 
+/* 测试桩必须同时屏蔽本地 sidecar 层。
+ *
+ * 为什么：pipeline 的 jrequest 会**先问 LocalSidecar.sidecarFetch**
+ * （127.0.0.1:4317/api/* 走本地库），本地答得上来就不发真 fetch。
+ * 而本地库现在真的有 /api/talent、/api/teams/:id/members 这些端点，
+ * 于是只劫持 globalThis.fetch 根本拦不到请求——S2_5 拿到的是本地真实数据，
+ * 不是桩数据，整个 [12] 段就测不到东西了。
+ *
+ * 屏蔽方式：把 sidecarFetch 临时替换成「我不处理」（返回 null），
+ * 请求就会穿到 globalThis.fetch，被 stub 接住。
+ */
 function stubFetch(routes) {
   const orig = globalThis.fetch
   const calls = []
@@ -441,22 +452,70 @@ function stubFetch(routes) {
   return { restore: () => { globalThis.fetch = orig }, calls }
 }
 
+/** 临时让 LocalSidecar.sidecarFetch 不接管请求（返回 null = 不归我管） */
+async function muteLocalSidecar() {
+  const LS = await import('../lib/orchestrator/localSidecar.mjs')
+  const orig = LS.sidecarFetch
+  try {
+    Object.defineProperty(LS, 'sidecarFetch', {
+      value: async () => null, configurable: true, writable: true,
+    })
+  } catch {
+    // ESM 命名空间不可写时退而求其次：直接在模块对象上挂 override
+    LS.__sidecarFetchOverride = async () => null
+  }
+  return () => {
+    try {
+      Object.defineProperty(LS, 'sidecarFetch', { value: orig, configurable: true, writable: true })
+    } catch { /* 恢复失败不影响测试结论 */ }
+  }
+}
+
 async function runS25({ members = [], created = true, freeDisabled = false, config = null }) {
   const Reg = await import('../lib/orchestrator/registry.mjs')
   const P = await import('../lib/orchestrator/pipeline.mjs')
+  // 关掉本地 sidecar 层：本地库真有 /api/talent 等端点，不关的话请求被本地接走，
+  // 桩永远拿不到，测的就不是桩数据了。
+  const prevLocal = P.setLocalSidecarEnabled(false)
   const sceneId = 'verify-routes-s25-' + Math.random().toString(36).slice(2, 8)
   const added = await Reg.addScenario({
     id: sceneId, name: 'S2_5 选路验证', kind: 'general',
     workspace: '/tmp/dsh-verify', presetId: 'ai-team',
+    // 本段只验「选路」链路，不验编制规模策略 —— 必须显式钉死岗位清单。
+    //
+    // 为什么不能用 projectSize：动态编制生效后，tiny 只有 maker+auditor 两岗，
+    // 与这里要断言的「architect 走 audit 链」对不上。规模档决定的是「要几个人」，
+    // 而本段要的是固定的三个域各自选到什么通道，两者不是一回事。
+    // 用 requiredRoles 显式指定，让 rosterPlan 走「显式岗位最高优先」分支。
+    requiredRoles: ['architect', 'maker', 'auditor'],
   })
   if (!added.ok) throw new Error('临时场景注册失败：' + JSON.stringify(added.errors))
-  await Reg.updateScenario(sceneId, { teamId: 'team_route_stub' })
+  await Reg.updateScenario(sceneId, {
+    teamId: 'team_route_stub',
+    requiredRoles: ['architect', 'maker', 'auditor'],
+  })
   const store = { items: members.slice() }
+  // 人才池与「本团队在编」必须分开建模，否则名额会被池子撑满。
+  // 真实语义：GET /members 只回**已雇佣**的人（名额口径），GET /talent 回全池。
+  const employed = new Set()
   const { restore, calls } = stubFetch({
-    'GET /api/teams/team_route_stub/members': () => ({ items: store.items }),
+    'GET /api/teams/team_route_stub/members': () => ({ items: store.items.filter((x) => employed.has(x.id)) }),
     'GET /api/teams': { items: [{ id: 'team_route_stub', maxMembers: 8 }] },
+    'GET /api/talent': () => ({ items: store.items }),
+    'POST /api/teams/team_route_stub/hire': ({ body }) => {
+      const hit = store.items.find((x) => x.id === body.memberId)
+      if (!hit) return { error: `人才 ${body.memberId} 不在池里` }
+      employed.add(hit.id)
+      return { ok: true, hired: true, memberId: body.memberId }
+    },
     'POST /api/teams/team_route_stub/members': ({ body }) => {
       if (!created) return { error: 'stub 拒绝建成员' }
+      // 池里已有同名 → 复用并雇佣（existed:true，与真实 sidecar 一致）
+      const same = store.items.find((x) => String(x.name).toLowerCase() === String(body.name).toLowerCase())
+      if (same) {
+        employed.add(same.id)
+        return { member: same, existed: true }
+      }
       const m = {
         id: 'm_' + String(body.name).toLowerCase(), teamId: 'team_route_stub',
         name: body.name, role: body.role, status: 'idle', agentSessionId: null,
@@ -464,6 +523,7 @@ async function runS25({ members = [], created = true, freeDisabled = false, conf
         reasoningEffort: body.reasoningEffort ?? null, blockers: [],
       }
       store.items.push(m)
+      employed.add(m.id)
       return { member: m }
     },
     'PATCH /api/members/m_existing': ({ body }) => ({ ok: true, patch: body }),
@@ -474,13 +534,14 @@ async function runS25({ members = [], created = true, freeDisabled = false, conf
     return { out, step, calls }
   } finally {
     restore()
+    P.setLocalSidecarEnabled(prevLocal)
     await Reg.removeScenario(sceneId).catch(() => null)
   }
 }
 
 {
   const { step, calls } = await runS25({ members: [] })
-  t('S2_5 跑到 ok（三人建齐）', Boolean(step) && step.ok === true, step && step.detail)
+  t('S2_5 跑到 ok（三域建齐）', Boolean(step) && step.ok === true, step && step.detail)
   const posts = calls.filter((c) => c.key === 'POST /api/teams/team_route_stub/members').map((c) => c.body)
   t('建了 3 条成员记录', posts.length === 3, posts.length)
   const byName = Object.fromEntries(posts.map((b) => [b.name, b]))
@@ -1229,7 +1290,7 @@ console.log('\n[19] chat-open 回落：resolveChatRoute 不许落到被禁用/�
 /* ══ 20. 层级概念：14 前缀 = 一个插件内的 14 条上游通道 ══
  * 命名/界面层级修正，不改选路逻辑。锁三件事
  * ① routes.mjs 导出 PLUGIN_ID / RELAY_ENDPOINT / LANE_OF / LANE_COUNT；
- * ② LANE_COUNT === 14，且 14 个 key 与 dsh_team_models 实测的 provider 前缀一致；
+ * ② LANE_COUNT === 14，且 14 个 key 与 list_agents 实测的 provider 前缀一致；
  * ③ route-config.json 的 disabledReason 文案点明「插件的一条通道 + 背后上游 + 个人余额」。
  */
 console.log('\n[20] 层级概念：14 个前缀是 our-free-model 插件内的 14 条上游通道')
@@ -1237,7 +1298,7 @@ console.log('\n[20] 层级概念：14 个前缀是 our-free-model 插件内的 1
   t('PLUGIN_ID = our-free-model', R.PLUGIN_ID === 'our-free-model', String(R.PLUGIN_ID))
   t('RELAY_ENDPOINT 指向 127.0.0.1:18326', /127\.0\.0\.1:18326/.test(String(R.RELAY_ENDPOINT)), String(R.RELAY_ENDPOINT))
   t('LANE_OF 是对象且导出', R.LANE_OF && typeof R.LANE_OF === 'object' && !Array.isArray(R.LANE_OF))
-  t('LANE_COUNT = 14（dsh_team_models 去重的 provider 前缀数）', R.LANE_COUNT === 14, `${R.LANE_COUNT} / ${Object.keys(R.LANE_OF || {}).join(',')}`)
+  t('LANE_COUNT = 14（list_agents 去重的 provider 前缀数）', R.LANE_COUNT === 14, `${R.LANE_COUNT} / ${Object.keys(R.LANE_OF || {}).join(',')}`)
  // 14 个前缀必须是面板实际会展示的那些（与 PROVIDER_PRIORITY 对照，允许 LANE_OF 多含 ollama-local 等）
   const LANE_KEYS = Object.keys(R.LANE_OF || {})
   t('LANE_OF 恰含 14 个 key', LANE_KEYS.length === 14, LANE_KEYS.join(','))
