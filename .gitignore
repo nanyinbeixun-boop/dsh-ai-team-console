@@ -74,3 +74,13 @@ capability-probe.json
 *probe*.json
 *probe*.json
 window-*.json
+
+# ── 本机工具产物（AOCI 仓库认知层）──────────────────────────
+# 这些文件由本机工具在仓库根生成，内容是本机索引与工具状态，
+# 不属于插件源码，也不该出现在公开仓库里。
+.aoci/
+aoci.txt
+aoci.code.txt
+aoci.meta.txt
+AGENTS.md
+.gitattributes
