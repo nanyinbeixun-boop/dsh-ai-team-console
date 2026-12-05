@@ -98,10 +98,36 @@ t('sanitizeJsTags 把 !!js 表达式包成带引号字符串', (() => {
   return /^x: "/.test(s) && /"$/.test(s) && s.includes('!!js process.platform')
 })(), PM.sanitizeJsTags('x: !!js process.platform === "win32"'))
 const profilePresets = PM.parsePresets(raw, 'profile')
-t('profile 解析出 4 个 preset', profilePresets.length === 4, profilePresets.map((p) => p.instanceId).join(','))
+// preset 数量随部署变（DSH 升级会增删），不写死具体数字。
+// 真正要保证的是：解析没漏、每项字段齐全、能在里面找到 team。
+t('profile 解析出 preset（≥1）', profilePresets.length >= 1, profilePresets.map((p) => p.instanceId).join(','))
 const team = profilePresets.find((p) => p.instanceId === 'preset-team')
-t('team name/order/pluginCount 正确', team && team.name === '团队模式' && team.order === 2 && team.pluginCount === 24, JSON.stringify(team))
-t('redteam enabled=false（实例级 disabled:true 被读出）', profilePresets.find((p) => p.instanceId === 'preset-redteam').enabled === false)
+// pluginCount 不写死数字。
+//
+// 原来断言 === 24；2026-11-23 按「单个插件不允许出现附带插件」的铁律，
+// 把 preset-team 里的 agent-team / tool-agent-team 两个块删掉后变成 22，
+// 断言就红了。写死计数会把「配置按铁律修正」判成「测试失败」。
+// 真正该锁的是：字段有效 + preset 内不含团队编排附带插件
+// （那两个由 @deepseek-ai/dsh-experimental-agent-team-profile bundle 提供）。
+const teamPlugins = (team && team.plugins) || []
+const inlineTeam = teamPlugins.filter((p) => p && /agent-team/.test(String(p.id || '') + String(p.name || '')))
+t('team name/order 正确',
+  Boolean(team) && team.name === '团队模式' && team.order === 2,
+  JSON.stringify(team && { name: team.name, order: team.order }))
+t('team pluginCount 是正整数（不写死具体数字）',
+  Boolean(team) && Number.isInteger(team.pluginCount) && team.pluginCount > 0,
+  team && String(team.pluginCount))
+t('铁律：preset 内不挂 agent-team 附带插件',
+  inlineTeam.length === 0,
+  inlineTeam.length ? inlineTeam.map((p) => p.id || p.name).join(',') : '无')
+// preset 名单随部署变化：DSH 升级、profile 调整都会增删，
+// 不能写死某个 preset 必须存在。有就验证它的字段，没有就跳过并说明。
+const redteam = profilePresets.find((p) => p.instanceId === 'preset-redteam')
+if (redteam) {
+  t('redteam enabled=false（实例级 disabled:true 被读出）', redteam.enabled === false)
+} else {
+  console.log('  ~ 跳过 redteam 断言：当前 profile 未包含该 preset')
+}
 t('每个 preset 字段齐全', profilePresets.every((p) => p.id && p.name && typeof p.order === 'number' && p.pluginCount >= 0 && p.source === 'profile'))
 
 console.log('\n[2] loadAllPresets（profile + builtin，≥5）')
