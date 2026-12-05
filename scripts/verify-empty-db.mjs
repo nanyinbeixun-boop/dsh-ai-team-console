@@ -163,6 +163,78 @@ try {
 }
 
 Store.close()
+
+console.log('\n[6] 老库补列路径（缺列的旧库 open 后必须补齐）')
+
+// 团队复验时发现：team.archived_at 不在 ensureColumn 里，
+// 老库上 listTeams() 直接抛 no such column: archived_at，
+// 而 stats() 的 catch 把它吞成 teams=0 —— 表面健康、实际读不出团队。
+// memory.member_id / task_id 更是一直靠 scripts/backfill-*.mjs 手工 ALTER，
+// 与「migrate 是 schema 唯一事实来源」自相矛盾。
+const OLDDB = join(TMP, 'oldschema.db')
+for (const s of ['', '-wal', '-shm']) {
+  try { rmSync(OLDDB + s, { force: true }) } catch { /* ignore */ }
+}
+
+// 手搓一个缺列的旧库
+const { DatabaseSync } = await import('node:sqlite')
+const rawOld = new DatabaseSync(OLDDB)
+rawOld.exec(`CREATE TABLE team (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, workspace TEXT,
+  max_members INTEGER NOT NULL DEFAULT 8, max_concurrency INTEGER NOT NULL DEFAULT 3,
+  permission_preset TEXT DEFAULT 'danger-full-access', agent_preset TEXT,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+)`)
+rawOld.exec(`CREATE TABLE member (
+  id TEXT PRIMARY KEY, team_id TEXT NOT NULL, name TEXT NOT NULL, role TEXT,
+  model TEXT, agent_provider TEXT, reasoning_effort TEXT, agent_preset TEXT,
+  permission_preset TEXT, context_mode TEXT, agent_session_id TEXT,
+  parent_session_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+)`)
+rawOld.exec(`CREATE TABLE memory (
+  id TEXT PRIMARY KEY, team_id TEXT, scope TEXT, title TEXT, body TEXT,
+  tags TEXT, created_at TEXT NOT NULL
+)`)
+rawOld.exec(`INSERT INTO team (id,name,created_at,updated_at) VALUES ('t-old','旧团队','2026-01-01','2026-01-01')`)
+rawOld.close()
+t('已手搓缺列旧库', true, 'team 无 archived_at / member 无 domain / memory 无 member_id')
+
+process.env.ATC_DB_PATH = OLDDB
+
+// 重新 import 一份干净的模块实例（缓存里有旧路径的连接）
+const StoreOld = await import(
+  pathToFileURL(ORCH + 'localStore.mjs').href + '?old=' + Date.now()
+)
+
+try {
+  const dbOld = StoreOld.open()
+  const teamColsOld = dbOld.prepare('PRAGMA table_info(team)').all().map((c) => c.name)
+  const memColsOld = dbOld.prepare('PRAGMA table_info(member)').all().map((c) => c.name)
+  const memoColsOld = dbOld.prepare('PRAGMA table_info(memory)').all().map((c) => c.name)
+
+  t('补出 team.archived_at', teamColsOld.includes('archived_at'), teamColsOld.join(','))
+  t('补出 member.domain', memColsOld.includes('domain'))
+  t('补出 memory.member_id', memoColsOld.includes('member_id'))
+  t('补出 memory.task_id', memoColsOld.includes('task_id'))
+
+  // 关键：listTeams 在老库上必须能用
+  try {
+    const teamsOld = StoreOld.listTeams()
+    t('老库 listTeams() 可用', Array.isArray(teamsOld), `${teamsOld.length} 个团队`)
+    t('老库数据没丢', teamsOld.some((x) => x.id === 't-old'))
+  } catch (e) {
+    t('老库 listTeams() 可用', false, e.message)
+  }
+
+  StoreOld.close()
+} catch (e) {
+  t('老库 open() 成功', false, e.message)
+}
+
+for (const s of ['', '-wal', '-shm']) {
+  try { rmSync(OLDDB + s, { force: true }) } catch { /* ignore */ }
+}
+
 // 清理
 for (const suffix of ['', '-wal', '-shm']) {
   try { rmSync(DBPATH + suffix, { force: true }) } catch { /* ignore */ }
