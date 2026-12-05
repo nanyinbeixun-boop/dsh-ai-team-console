@@ -979,9 +979,21 @@ console.log('\n[16] 动态编制（按项目规模定岗）')
     rNames.every((n) => ['analyst', 'collector', 'auditor'].includes(n)), rNames.join(','))
 
   // 规模越大岗位越多
+  //
+  // 分档规则（用户 2026-12-05 明确授权）：
+  //   tiny / small  精简，接受角色缺口
+  //   medium        模板必须齐全
+  //   large         模板齐全 + 超编到规模档人数
+  // 所以 tiny=2 / large=8 仍然成立，medium 固定为模板岗位数（software 是 6）。
   const tiny = R.decideRoster({ kind: 'software', explicitSize: 'tiny' })
+  const small = R.decideRoster({ kind: 'software', explicitSize: 'small' })
+  const medium = R.decideRoster({ kind: 'software', explicitSize: 'medium' })
   const large = R.decideRoster({ kind: 'software', explicitSize: 'large' })
   t('large 岗数 > tiny 岗数', large.roles.length > tiny.roles.length)
+  t('规模递增岗位不减', tiny.roles.length <= small.roles.length
+    && small.roles.length <= medium.roles.length
+    && medium.roles.length <= large.roles.length,
+    [tiny, small, medium, large].map((x) => x.roles.length).join(' ≤ '))
 
   // 空输入不炸，落默认中型
   t('空输入不炸', (() => { try { return R.decideRoster({}).roles.length > 0 } catch { return false } })())
