@@ -63,9 +63,18 @@ async function main() {
     }
     const ms = Date.now() - t0
     if (status !== 'fail') {
- // 非零退出码也可能是 script 主动 exit(1) 表示断言失败
+      // 判据只有两条，且都必须来自**断言汇总行**，不能扫全文：
+      //   1. 退出码非零（node 里 process.exit(fail === 0 ? 0 : 1)）
+      //   2. 汇总行明确写 fail=N（N>0）
+      //
+      // 曾经这里还有一条 `/未通过|不通过|FAIL\b/.test(out)` 扫全文——
+      // 它会咬到测试脚本里的**样本数据**：verify-p16 现在就有断言
+      // 拿「不通过」「未发现不通过项」当输入文本测结论解析器，
+      // 于是脚本明明 156 条断言全过，调度器却报 FAIL。
+      // 扫全文判成败等于让被测数据决定测试结果，必须去掉。
       if (/\bpass=\d+\s+fail=[1-9]/.test(out)) status = 'fail'
-      if (/未通过|不通过|FAIL\b/.test(out)) status = 'fail'
+      // 只认行首的显式失败标记（脚本自己的输出格式），不认正文里任何位置的词
+      if (/^[\[\s]*FAIL[\]\s]/m.test(out)) status = 'fail'
     }
  // 取最后一行非空作为摘要
     const lines = out.split('\n').map((l) => l.trim()).filter(Boolean)
